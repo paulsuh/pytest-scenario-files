@@ -91,10 +91,13 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError("The --psf-load-resposes and --psf-load-respx options are mutually exclusive.")
 
 
-def _load_test_data_from_file(filepath: str) -> dict[str, Any]:
+def _load_test_data_from_file(filepath: str, test_file_dir: str) -> dict[str, Any]:
     """Load test data from a file and return it as a dictionary.
 
     :param str filepath: The path of the file to load.
+    :param str test_file_dir: The directory of the pytest test file that triggered this
+        load, used as the default root to resolve any references made from this data
+        file.
 
     :returns: The loaded test data as a dictionary.
     :rtype: dict[str, Any]
@@ -118,17 +121,33 @@ def _load_test_data_from_file(filepath: str) -> dict[str, Any]:
             if not isinstance(case_data, dict):
                 raise BadTestCaseDataException(f"From {filepath}: data for test case {case_name} is not a dict. ")
 
-        _load_referenced_data(test_data)
+        _load_referenced_data(test_data, filepath, test_file_dir)
 
         return test_data
 
 
-def _load_referenced_data(base_data_dict: dict[str, dict[str, Any]]) -> None:
+def _load_referenced_data(
+    base_data_dict: dict[str, dict[str, Any]],
+    referencing_file_path: str,
+    test_file_dir: str,
+) -> None:
     """Load data for fixtures that refer to fixtures in other files.
 
+    A reference is resolved by searching the directory tree rooted at the pytest test
+    file's own directory, falling back to the current working directory if nothing is
+    found there - this keeps an unrelated, same-named data file located elsewhere in the
+    project from colliding with the intended one during merging.
+
     :param base_data_dict: A dictionary containing test cases and their fixtures.
+    :param referencing_file_path: The path of the file that may hold references, used to
+        name the file in error messages.
+    :param test_file_dir: The directory of the pytest test file that triggered this
+        load, used as the default search root.
 
     :returns: None
+
+    :raises BadTestCaseDataException: If a reference cannot be resolved in any of the
+        roots that were searched.
 
     """
     for one_test_case in base_data_dict.values():
@@ -137,7 +156,32 @@ def _load_referenced_data(base_data_dict: dict[str, dict[str, Any]]) -> None:
                 if one_fixture_value.startswith("__"):
                     data_file_path = one_fixture_value.removeprefix("__")
                     ref_data_file_name, ref_test_case, ref_fixture = data_file_path.split(":")
-                    referenced_data_file_contents = _locate_and_load_data_files(ref_data_file_name, os.getcwd())
+
+                    referenced_data_file_contents = _locate_and_load_data_files(
+                        ref_data_file_name, test_file_dir, test_file_dir
+                    )
+                    roots_searched = [test_file_dir]
+                    if ref_test_case not in referenced_data_file_contents:
+                        # Not found searching the test file's own directory downward -
+                        # fall back to searching from cwd, to support references that
+                        # intentionally point outside of the test file's own subtree.
+                        referenced_data_file_contents = _locate_and_load_data_files(
+                            ref_data_file_name, os.getcwd(), test_file_dir
+                        )
+                        roots_searched.append(os.getcwd())
+
+                    if ref_test_case not in referenced_data_file_contents:
+                        raise BadTestCaseDataException(
+                            f"In {referencing_file_path}, reference '__{data_file_path}' could not be resolved: "
+                            f"no data file matching '{ref_data_file_name}' with scenario '{ref_test_case}' was "
+                            f"found. Searched: {roots_searched}"
+                        )
+                    if ref_fixture not in referenced_data_file_contents[ref_test_case]:
+                        raise BadTestCaseDataException(
+                            f"In {referencing_file_path}, reference '__{data_file_path}' could not be resolved: "
+                            f"scenario '{ref_test_case}' has no fixture '{ref_fixture}'. Searched: {roots_searched}"
+                        )
+
                     one_test_case[one_fixture_name] = referenced_data_file_contents[ref_test_case][ref_fixture]
 
 
@@ -145,16 +189,18 @@ def _locate_and_load_test_data(test_name: str, dir_name: str) -> dict[str, dict[
     """Locates and loads test data for the given test name.
 
     :param str test_name: The name of the test.
-    :param str dir_name: path where to start the search for the data files
+    :param str dir_name: path where to start the search for the data files; this is
+        also the pytest test file's own directory, used as the default root for
+        resolving any references made while loading this test's data.
 
     :returns: A dictionary containing the loaded test data.
     :rtype: dict
 
     """
-    return _locate_and_load_data_files("data_" + test_name, dir_name)
+    return _locate_and_load_data_files("data_" + test_name, dir_name, dir_name)
 
 
-def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, dict[str, Any]]:
+def _locate_and_load_data_files(filename_base: str, dir_name: str, test_file_dir: str) -> dict[str, dict[str, Any]]:
     """Locates and loads data for the given file name.
 
     This function is used by both _locate_and_load_test_data() and
@@ -162,6 +208,10 @@ def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, 
 
     :param str filename_base: The root name of the files to be loaded.
     :param str dir_name: path where to start the search for the data files
+    :param str test_file_dir: The pytest test file's own directory, used as the default
+        root for resolving any references made while loading files found by this
+        search - independent of ``dir_name``, which may be the cwd fallback root rather
+        than the test file's directory.
 
     :returns: A dictionary containing the loaded data.
     :rtype: dict
@@ -175,7 +225,7 @@ def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, 
         test_data_filenames = [one_filename for one_filename in files if one_filename.startswith(filename_base)]
 
         for one_data_file in test_data_filenames:
-            test_data = _load_test_data_from_file(join(root, one_data_file))
+            test_data = _load_test_data_from_file(join(root, one_data_file), test_file_dir)
             _merge_new_test_data(result, test_data, one_data_file)
 
     return result
