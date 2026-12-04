@@ -9,6 +9,20 @@
 - Raise `BadTestCaseDataException` (naming the referencing file, the
   reference, and every root searched) instead of a bare `KeyError` when a
   `__file:scenario:fixture` reference cannot be resolved.
+- Add `--psf-alt-data-root` command line/ini option (repeatable) and an
+  `alt_data_roots` list under `[tool.pytest_scenario_files]` in
+  `pyproject.toml` to supply additional roots to search when resolving
+  `__file:scenario:fixture` data references. These are searched, in order,
+  before the default search (the test file's own directory, then the
+  current working directory), making it possible to try an alternate set of
+  scenario files without affecting the default search path. A pyproject.toml
+  entry may be a plain path (relative to the project root) or one of the
+  special values `"cwd"` or `"project_root"`. A miss in an additional root
+  simply falls through to the next without error.
+- Warn with `AmbiguousReferenceDataWarning`, naming the directory chosen and
+  the ones ignored, instead of raising or silently merging, when a single
+  root's search for a `__file:scenario:fixture` reference finds matching data
+  in more than one directory.
 
 #### 1.4 - 2026-10-24
 

@@ -82,6 +82,55 @@ If a reference cannot be resolved in either root, or the data it resolves to is 
 the requested fixture, a ``BadTestCaseDataException`` is raised naming the referencing
 file, the reference string, and every root that was searched.
 
+***************************************
+ Controlling the Reference Search Root
+***************************************
+
+Additional roots can be supplied to search *before* that default search, in either of
+two ways (which may be combined):
+
+- The ``--psf-alt-data-root`` command line/ini option, which applies to every reference
+  resolved during the test run. It may be passed multiple times to add several roots,
+  searched in the order given:
+
+  .. code-block:: console
+
+      pytest --psf-alt-data-root=tests/alt_data_1 --psf-alt-data-root=tests/alt_data_2
+
+- An ``alt_data_roots`` list under ``[tool.pytest_scenario_files]`` in
+  ``pyproject.toml``, which applies to every reference resolved during the test run:
+
+  .. code-block:: toml
+      :caption: ``pyproject.toml``
+
+      [tool.pytest_scenario_files]
+      alt_data_roots = ["tests/alt_data"]
+
+  Each entry is either a plain path (resolved relative to the directory containing
+  ``pyproject.toml``) or one of two special values: ``"cwd"`` for the current working
+  directory, or ``"project_root"`` for the directory containing ``pyproject.toml``
+  itself.
+
+The full search order is: each root from ``--psf-alt-data-root`` (in the order given),
+then each root from ``alt_data_roots`` (in the order given), then the test file's own
+directory, then the current working directory. The search stops at the first root where
+the reference resolves.
+
+This is designed to let you try an alternate set of scenario files - for example,
+during development of a new data file - without disturbing the default search: a
+reference missing from an additional root simply falls through to the next root, with
+no error.
+
+Within a single root's own search, data for the reference may be found in more than one
+directory - for example, if a root is a large tree with more than one subdirectory
+happening to contain a same-named file. Finding it in exactly one directory works as
+described above: the data merges normally, and a genuine conflict (the same fixture
+defined twice for the same test case) still raises. Finding it in *more than one*
+directory is treated as an unintended duplicate rather than a deliberate split: the
+first directory (in sorted order) is used, and an ``AmbiguousReferenceDataWarning`` is
+emitted naming the directory that was chosen and the ones that were ignored, rather than
+merging across directories or raising.
+
 ***************************
  Indirect Parameterization
 ***************************
