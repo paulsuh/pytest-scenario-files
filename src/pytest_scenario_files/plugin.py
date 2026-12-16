@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tomllib
 import warnings
 from collections.abc import Generator
 from contextlib import nullcontext
@@ -17,6 +18,17 @@ if TYPE_CHECKING:
     from respx import MockResponse, MockRouter
 
 
+class AmbiguousReferenceDataWarning(UserWarning):
+    """Warns that a reference matched data files in more than one directory.
+
+    Raised when resolving a ``__file:scenario:fixture`` reference finds matching data
+    files in more than one directory within the same search root. The first directory
+    (in sorted order) is used; the rest are ignored, since this usually indicates an
+    unintended duplicate rather than a deliberate split.
+
+    """
+
+
 # configuration flag holding space
 class _PsfConfigTuple(NamedTuple):
     psf_load_responses: bool
@@ -24,6 +36,7 @@ class _PsfConfigTuple(NamedTuple):
     psf_load_respx: bool
     psf_assert_all_called: bool
     psf_assert_all_mocked: bool
+    psf_alt_data_root: list[str]
 
 
 _config_keys = (
@@ -33,6 +46,16 @@ _config_keys = (
     ("psf-assert-all-called", "Are all responses required to be fired (for Respx)?"),
     ("psf-assert-all-mocked", "Are all Httpx calls required to be mocked (for Respx)?"),
 )
+
+# Name of the table in pyproject.toml holding plugin configuration, and the key within
+# it supplying extra roots to search ahead of the default search when resolving
+# "__file:scenario:fixture" references, e.g.:
+#
+#     [tool.pytest_scenario_files]
+#     alt_data_roots = ["tests/alt_data", "cwd"]
+#
+_PYPROJECT_TABLE = "pytest_scenario_files"
+_ALT_DATA_ROOT_KEY = "alt_data_roots"
 
 
 _psf_configs: _PsfConfigTuple
@@ -69,10 +92,54 @@ def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginMa
             dest=opt,
             help=help_text,
         )
+    option_group.addoption(
+        "--psf-alt-data-root",
+        action="append",
+        default=[],
+        dest="psf-alt-data-root",
+        help=(
+            "Additional directory to search, before the default search, when "
+            "resolving '__file:scenario:fixture' data references. Repeatable to add "
+            "several roots, tried in the order given, ahead of any roots configured "
+            "via pyproject.toml."
+        ),
+    )
+
+
+def _resolve_pyproject_alt_data_roots(rootpath: Path) -> list[str]:
+    """Read ``alt_data_roots`` from the ``[tool.pytest_scenario_files]`` pyproject.toml table.
+
+    :param rootpath: The pytest session's root directory, where ``pyproject.toml`` is
+        expected to live.
+
+    :returns: The configured roots, in the order given, with the special values
+        ``"cwd"`` and ``"project_root"`` resolved and any other relative path resolved
+        against ``rootpath``.
+    :rtype: list[str]
+
+    """
+    pyproject_path = rootpath / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return []
+
+    with open(pyproject_path, "rb") as fp:
+        pyproject_data = tomllib.load(fp)
+
+    raw_roots = pyproject_data.get("tool", {}).get(_PYPROJECT_TABLE, {}).get(_ALT_DATA_ROOT_KEY, [])
+
+    resolved_roots = []
+    for one_root in raw_roots:
+        if one_root == "cwd":
+            resolved_roots.append(os.getcwd())
+        elif one_root == "project_root":
+            resolved_roots.append(str(rootpath))
+        else:
+            resolved_roots.append(str(rootpath / one_root))
+    return resolved_roots
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Get config data from command line flags
+    """Get config data from command line flags and pyproject.toml.
 
     Raises an exception if both `--psf-load-responses` and `--psf-load-respx` are both
     enabled since these are mutually exclusive options. Also stores values for
@@ -86,15 +153,23 @@ def pytest_configure(config: pytest.Config) -> None:
 
     """
     global _psf_configs
-    _psf_configs = _PsfConfigTuple(*(config.getoption(opt) for opt, _ in _config_keys))
+    cli_alt_data_roots = cast("list[str]", config.getoption("psf-alt-data-root"))
+    pyproject_alt_data_roots = _resolve_pyproject_alt_data_roots(config.rootpath)
+    _psf_configs = _PsfConfigTuple(
+        **{opt.replace("-", "_"): config.getoption(opt) for opt, _ in _config_keys},
+        psf_alt_data_root=[*cli_alt_data_roots, *pyproject_alt_data_roots],
+    )
     if _psf_configs.psf_load_responses and _psf_configs.psf_load_respx:
         raise pytest.UsageError("The --psf-load-resposes and --psf-load-respx options are mutually exclusive.")
 
 
-def _load_test_data_from_file(filepath: str) -> dict[str, Any]:
+def _load_test_data_from_file(filepath: str, test_file_dir: str) -> dict[str, Any]:
     """Load test data from a file and return it as a dictionary.
 
     :param str filepath: The path of the file to load.
+    :param str test_file_dir: The directory of the pytest test file that triggered this
+        load, used as the default root to resolve any references made from this data
+        file.
 
     :returns: The loaded test data as a dictionary.
     :rtype: dict[str, Any]
@@ -118,43 +193,144 @@ def _load_test_data_from_file(filepath: str) -> dict[str, Any]:
             if not isinstance(case_data, dict):
                 raise BadTestCaseDataException(f"From {filepath}: data for test case {case_name} is not a dict. ")
 
-        _load_referenced_data(test_data)
+        _load_referenced_data(test_data, filepath, test_file_dir)
 
         return test_data
 
 
-def _load_referenced_data(base_data_dict: dict[str, dict[str, Any]]) -> None:
+def _load_referenced_data(
+    base_data_dict: dict[str, dict[str, Any]],
+    referencing_file_path: str,
+    test_file_dir: str,
+) -> None:
     """Load data for fixtures that refer to fixtures in other files.
 
+    The search for a reference tries, in order, each root in
+    ``_psf_configs.psf_alt_data_root`` (combining ``--psf-alt-data-root`` and any
+    pyproject.toml-configured roots, in that order), then the pytest test file's own
+    directory, then the current working directory, stopping at the first root where the
+    reference resolves. A miss in one root simply falls through to the next; a
+    duplicate match *within* a single root's own search is not an error (see
+    :func:`_locate_and_load_reference_data`) but does not stop the search for the exact
+    scenario/fixture being requested either.
+
     :param base_data_dict: A dictionary containing test cases and their fixtures.
+    :param referencing_file_path: The path of the file that may hold references, used to
+        name the file in error messages.
+    :param test_file_dir: The directory of the pytest test file that triggered this
+        load, used as part of the default search root.
 
     :returns: None
 
+    :raises BadTestCaseDataException: If a reference cannot be resolved in any of the
+        roots that were searched.
+
     """
+    search_roots = [*_psf_configs.psf_alt_data_root, test_file_dir, os.getcwd()]
+
     for one_test_case in base_data_dict.values():
         for one_fixture_name, one_fixture_value in one_test_case.items():
             if isinstance(one_fixture_value, str):
                 if one_fixture_value.startswith("__"):
                     data_file_path = one_fixture_value.removeprefix("__")
                     ref_data_file_name, ref_test_case, ref_fixture = data_file_path.split(":")
-                    referenced_data_file_contents = _locate_and_load_data_files(ref_data_file_name, os.getcwd())
+
+                    referenced_data_file_contents: dict[str, dict[str, Any]] = {}
+                    roots_searched: list[str] = []
+                    for one_root in search_roots:
+                        roots_searched.append(one_root)
+                        referenced_data_file_contents = _locate_and_load_reference_data(
+                            ref_data_file_name, one_root, test_file_dir
+                        )
+                        if ref_test_case in referenced_data_file_contents:
+                            break
+
+                    if ref_test_case not in referenced_data_file_contents:
+                        raise BadTestCaseDataException(
+                            f"In {referencing_file_path}, reference '__{data_file_path}' could not be resolved: "
+                            f"no data file matching '{ref_data_file_name}' with scenario '{ref_test_case}' was "
+                            f"found. Searched: {roots_searched}"
+                        )
+                    if ref_fixture not in referenced_data_file_contents[ref_test_case]:
+                        raise BadTestCaseDataException(
+                            f"In {referencing_file_path}, reference '__{data_file_path}' could not be resolved: "
+                            f"scenario '{ref_test_case}' has no fixture '{ref_fixture}'. Searched: {roots_searched}"
+                        )
+
                     one_test_case[one_fixture_name] = referenced_data_file_contents[ref_test_case][ref_fixture]
+
+
+def _locate_and_load_reference_data(filename_base: str, dir_name: str, test_file_dir: str) -> dict[str, dict[str, Any]]:
+    """Locate and load data for a single ``__file:scenario:fixture`` reference within one root.
+
+    Unlike :func:`_locate_and_load_data_files` (used for a test's own primary
+    ``data_<test_name>*`` discovery), this groups matches by the directory they were
+    found in rather than flattening them together:
+
+    - If matches are found in exactly one directory, they are merged normally (see
+      :func:`_merge_new_test_data`); a genuine conflict - the same fixture defined twice
+      for the same test case - still raises.
+    - If matches are found in more than one distinct directory under ``dir_name``, that
+      is treated as unintentional duplication rather than a deliberate split: the first
+      directory (in sorted order, for determinism) is used, and
+      :class:`AmbiguousReferenceDataWarning` is emitted naming the directory that was
+      chosen and the ones that were ignored.
+
+    :param str filename_base: The root name of the referenced data file(s).
+    :param str dir_name: The root to search, one of the roots from
+        ``_psf_configs.psf_alt_data_root``, the test file's own directory, or cwd.
+    :param str test_file_dir: The pytest test file's own directory, used as the default
+        root for resolving any references made while loading files found by this
+        search.
+
+    :returns: A dictionary containing the loaded data.
+    :rtype: dict
+
+    """
+    matching_files_by_dir: dict[str, list[str]] = {}
+    for root, dirs, files in os.walk(dir_name):
+        matched_files = [one_filename for one_filename in files if one_filename.startswith(filename_base)]
+        if matched_files:
+            matching_files_by_dir[root] = matched_files
+
+    if not matching_files_by_dir:
+        return {}
+
+    sorted_dirs = sorted(matching_files_by_dir)
+    chosen_dir = sorted_dirs[0]
+    if len(sorted_dirs) > 1:
+        warnings.warn(
+            f"Reference to '{filename_base}' matched data in more than one directory "
+            f"under '{dir_name}': {sorted_dirs}. Using '{chosen_dir}'; the rest were "
+            f"ignored.",
+            AmbiguousReferenceDataWarning,
+            stacklevel=2,
+        )
+
+    result: dict[str, dict[str, Any]] = {}
+    for one_data_file in matching_files_by_dir[chosen_dir]:
+        test_data = _load_test_data_from_file(join(chosen_dir, one_data_file), test_file_dir)
+        _merge_new_test_data(result, test_data, one_data_file)
+
+    return result
 
 
 def _locate_and_load_test_data(test_name: str, dir_name: str) -> dict[str, dict[str, Any]]:
     """Locates and loads test data for the given test name.
 
     :param str test_name: The name of the test.
-    :param str dir_name: path where to start the search for the data files
+    :param str dir_name: path where to start the search for the data files; this is
+        also the pytest test file's own directory, used as the default root for
+        resolving any references made while loading this test's data.
 
     :returns: A dictionary containing the loaded test data.
     :rtype: dict
 
     """
-    return _locate_and_load_data_files("data_" + test_name, dir_name)
+    return _locate_and_load_data_files("data_" + test_name, dir_name, dir_name)
 
 
-def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, dict[str, Any]]:
+def _locate_and_load_data_files(filename_base: str, dir_name: str, test_file_dir: str) -> dict[str, dict[str, Any]]:
     """Locates and loads data for the given file name.
 
     This function is used by both _locate_and_load_test_data() and
@@ -162,6 +338,10 @@ def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, 
 
     :param str filename_base: The root name of the files to be loaded.
     :param str dir_name: path where to start the search for the data files
+    :param str test_file_dir: The pytest test file's own directory, used as the default
+        root for resolving any references made while loading files found by this
+        search - independent of ``dir_name``, which may be the cwd fallback root rather
+        than the test file's directory.
 
     :returns: A dictionary containing the loaded data.
     :rtype: dict
@@ -175,7 +355,7 @@ def _locate_and_load_data_files(filename_base: str, dir_name: str) -> dict[str, 
         test_data_filenames = [one_filename for one_filename in files if one_filename.startswith(filename_base)]
 
         for one_data_file in test_data_filenames:
-            test_data = _load_test_data_from_file(join(root, one_data_file))
+            test_data = _load_test_data_from_file(join(root, one_data_file), test_file_dir)
             _merge_new_test_data(result, test_data, one_data_file)
 
     return result
