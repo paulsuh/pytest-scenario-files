@@ -60,6 +60,28 @@ check_functionality``.
     There is nothing preventing an infinite self-referential loop although that is
     something that should be avoided.
 
+A reference is resolved by searching the directory tree rooted at the pytest test
+file's own directory - the same starting point used to find that test file's own
+``data_*`` files - falling back to the current working directory if nothing is found
+there. For example, with the layout:
+
+.. code-block::
+
+    tests/
+      platform_a/
+        test_foo.py             # test file's own directory is platform_a/
+        data_foo.yaml           # references __data_shared.yaml:...
+        data_shared.yaml        # found here first
+      platform_b/
+        data_shared.yaml        # a different, same-named file - ignored
+
+resolving the reference from ``data_foo.yaml`` finds ``platform_a/data_shared.yaml``
+without any risk of colliding with the unrelated file under ``platform_b/``.
+
+If a reference cannot be resolved in either root, or the data it resolves to is missing
+the requested fixture, a ``BadTestCaseDataException`` is raised naming the referencing
+file, the reference string, and every root that was searched.
+
 ***************************
  Indirect Parameterization
 ***************************

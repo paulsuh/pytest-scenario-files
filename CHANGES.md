@@ -1,5 +1,15 @@
 # Change Log
 
+#### 1.4.1 - 2026-12-XX (unreleased)
+
+- Fix `_load_referenced_data()` to search the pytest test file's own directory
+  tree before falling back to the current working directory, so a stray
+  duplicate of a referenced data file elsewhere under cwd no longer causes a
+  spurious merge conflict.
+- Raise `BadTestCaseDataException` (naming the referencing file, the
+  reference, and every root searched) instead of a bare `KeyError` when a
+  `__file:scenario:fixture` reference cannot be resolved.
+
 #### 1.4 - 2026-10-24
 
 - Remove support for Python 3.10, add support for Python 3.15.
